@@ -1,14 +1,20 @@
 name: Database Platform CI/CD
 
 on:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 'Deploy after verified backup and production approval'
+        type: boolean
+        default: false
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
 
 jobs:
-  validate-and-deploy:
-    name: Database Platform Pipeline
+  validate:
+    name: Database Platform Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -25,26 +31,65 @@ jobs:
           bash scripts/test_backup_restore.sh
           echo "✓ All database configurations and scripts validated successfully."
 
-      - name: Deploy to VPS (if SSH key configured)
-        if: github.ref == 'refs/heads/main'
-        id: deploy-step
+  deploy:
+    name: Deploy existing database platform (manual only)
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: oenexa-database-production
+      cancel-in-progress: false
+    steps:
+      - name: Require authorized deployment configuration
+        env:
+          SSH_HOST: ${{ secrets.SERVER_HOST }}
+          SSH_USER: ${{ secrets.SERVER_USER }}
+          SSH_FINGERPRINT: ${{ secrets.SERVER_SSH_FINGERPRINT }}
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          DEPLOY_DIR: ${{ vars.DATABASE_DEPLOY_DIR }}
         run: |
-          if [ -n "${{ secrets.VPS_SSH_KEY }}" ]; then
-            echo "has_key=true" >> $GITHUB_OUTPUT
-          else
-            echo "has_key=false" >> $GITHUB_OUTPUT
-            echo "::notice ::VPS_SSH_KEY secret not found in repository. Set VPS_SSH_KEY to enable auto-deploy."
+          set -eu
+          : "${SSH_HOST:?Configure SERVER_HOST in the production environment}"
+          : "${SSH_USER:?Configure SERVER_USER in the production environment}"
+          : "${SSH_FINGERPRINT:?Configure SERVER_SSH_FINGERPRINT in the production environment}"
+          : "${SSH_KEY:?Configure VPS_SSH_KEY in the production environment}"
+          if [ "$DEPLOY_DIR" != "/opt/oenexa/services/oenexa-database" ]; then
+            echo "::error::Set DATABASE_DEPLOY_DIR to the verified standalone database checkout; do not use another service directory."
+            exit 1
           fi
 
-      - name: Sync Database Config to VPS
-        if: steps.deploy-step.outputs.has_key == 'true'
-        uses: appleboy/ssh-action@v1.0.3
+      - name: Sync reviewed configuration to existing database platform
+        uses: appleboy/ssh-action@v1.2.5
+        env:
+          DEPLOY_DIR: ${{ vars.DATABASE_DEPLOY_DIR }}
+          DEPLOY_SHA: ${{ github.sha }}
         with:
-          host: 62.210.92.60
-          username: ubuntu
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
+          fingerprint: ${{ secrets.SERVER_SSH_FINGERPRINT }}
+          command_timeout: 10m
+          envs: DEPLOY_DIR,DEPLOY_SHA
           script: |
-            echo ">>> Updating database platform configurations on production VPS..."
-            cd /opt/oenexa/oenexa-database
-            git pull origin main || true
-            docker compose -f docker-compose.prod.yml up -d --no-deps postgres redis
+            set -eu
+            test "$DEPLOY_DIR" = /opt/oenexa/services/oenexa-database
+            test -d "$DEPLOY_DIR"
+            cd "$DEPLOY_DIR"
+            test "$(git rev-parse --show-toplevel)" = "$DEPLOY_DIR"
+            case "$(git remote get-url origin)" in
+              https://github.com/oenexa/oenexa-database.git|git@github.com:oenexa/oenexa-database.git) ;;
+              *) echo "Unexpected database repository origin"; exit 1 ;;
+            esac
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -f docker-compose.prod.yml
+            for service in postgres redis; do
+              docker compose -p oenexa-database -f docker-compose.prod.yml ps --status running --services | grep -Fx "$service"
+            done
+            git fetch origin main
+            test "$(git rev-parse origin/main)" = "$DEPLOY_SHA"
+            git merge --ff-only "$DEPLOY_SHA"
+            test "$(git rev-parse HEAD)" = "$DEPLOY_SHA"
+            docker compose -p oenexa-database -f docker-compose.prod.yml config -q
+            docker compose -p oenexa-database -f docker-compose.prod.yml up -d --no-deps --wait --wait-timeout 120 postgres redis
+            docker compose -p oenexa-database -f docker-compose.prod.yml ps postgres redis
