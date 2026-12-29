@@ -22,6 +22,7 @@ jobs:
           bash -n scripts/backup.sh
           bash -n scripts/restore.sh
           bash -n scripts/healthcheck.sh
+          bash scripts/test_backup_restore.sh
           echo "✓ All database configurations and scripts validated successfully."
 
       - name: Deploy to VPS (if SSH key configured)
